@@ -236,6 +236,38 @@ fn status_color(
     }
 }
 
+/// Copy a ratatui buffer into the frame at `area`. The buffer keeps the target
+/// frame's absolute coordinates (`Buffer::empty(area)` has its origin at the
+/// dock), so render callbacks and hit maps need no translation.
+fn blit_buffer_region(target: &mut FrameData, source: &Buffer, area: Rect) {
+    let source_area = source.area;
+    let copy_width = source_area.width.min(area.width);
+    let copy_height = source_area.height.min(area.height);
+    for row in 0..copy_height {
+        for col in 0..copy_width {
+            let x = area.x.saturating_add(col);
+            let y = area.y.saturating_add(row);
+            let Some(source_cell) = source.cell((x, y)) else {
+                continue;
+            };
+            let Some(target_cell) = target
+                .cells
+                .get_mut(y as usize * target.width as usize + x as usize)
+            else {
+                continue;
+            };
+            *target_cell = crate::protocol::CellData::from_ratatui_cell(source_cell);
+        }
+    }
+    if target
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| area.contains((cursor.x, cursor.y).into()))
+    {
+        target.cursor = None;
+    }
+}
+
 fn blit_pane_surface(target: &mut FrameData, source: &FrameData, area: Rect) {
     let copy_width = source.width.min(area.width);
     let copy_height = source.height.min(area.height);

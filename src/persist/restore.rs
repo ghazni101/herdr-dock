@@ -510,10 +510,17 @@ fn restore_tab(
     let mut panes = HashMap::new();
     let mut terminals = Vec::new();
     let mut terminal_runtimes = HashMap::new();
+    let mut dock_panes = HashSet::new();
     let mut failed_imports = 0;
     for id in &pane_ids {
         let old_id = reverse_id_map.get(id);
         let saved_pane = old_id.and_then(|old_id| snap.panes.get(old_id));
+        let saved_label = saved_pane.and_then(|p| p.label.clone());
+        let dock_slot =
+            saved_label.as_deref() == Some(crate::api::schema::DOCKED_SIDEBAR_PANE_LABEL);
+        if dock_slot {
+            dock_panes.insert(*id);
+        }
         let saved_cwd = saved_pane
             .map(|p| p.cwd.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
@@ -532,7 +539,6 @@ fn restore_tab(
             continue;
         }
 
-        let saved_label = saved_pane.and_then(|p| p.label.clone());
         let saved_agent_name = saved_pane.and_then(|p| p.agent_name.clone());
         let saved_managed_agent = saved_pane
             .and_then(|pane| pane.managed_agent_kind.as_deref())
@@ -631,6 +637,39 @@ fn restore_tab(
             continue;
         }
 
+        let dock_argv = dock_slot.then(crate::app::dock_slot_argv);
+        let spawn_restored = |dock_argv: Option<&[String]>| match dock_argv {
+            Some(argv) => TerminalRuntime::spawn_argv_command(
+                *id,
+                rows,
+                cols,
+                cwd.clone(),
+                argv,
+                &launch_env,
+                crate::pane::AgentDetection::Enabled,
+                runtime_context.scrollback_limit_bytes,
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                runtime_context.events.clone(),
+                runtime_context.render_notify.clone(),
+                runtime_context.render_dirty.clone(),
+            ),
+            None => TerminalRuntime::spawn_with_initial_history(
+                *id,
+                rows,
+                cols,
+                cwd.clone(),
+                runtime_context.scrollback_limit_bytes,
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                runtime_context.shell_config,
+                &launch_env,
+                startup.initial_history_ansi,
+                runtime_context.events.clone(),
+                runtime_context.render_notify.clone(),
+                runtime_context.render_dirty.clone(),
+            ),
+        };
         let runtime_result = {
             #[cfg(unix)]
             if let Some(imported) = imported_runtime {
@@ -647,40 +686,12 @@ fn restore_tab(
                     runtime_context.render_dirty.clone(),
                 )
             } else {
-                TerminalRuntime::spawn_with_initial_history(
-                    *id,
-                    rows,
-                    cols,
-                    cwd.clone(),
-                    runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
-                    None,
-                    runtime_context.shell_config,
-                    &launch_env,
-                    startup.initial_history_ansi,
-                    runtime_context.events.clone(),
-                    runtime_context.render_notify.clone(),
-                    runtime_context.render_dirty.clone(),
-                )
+                spawn_restored(dock_argv.as_deref())
             }
 
             #[cfg(not(unix))]
             {
-                TerminalRuntime::spawn_with_initial_history(
-                    *id,
-                    rows,
-                    cols,
-                    cwd.clone(),
-                    runtime_context.scrollback_limit_bytes,
-                    crate::terminal_theme::TerminalTheme::default(),
-                    None,
-                    runtime_context.shell_config,
-                    &launch_env,
-                    startup.initial_history_ansi,
-                    runtime_context.events.clone(),
-                    runtime_context.render_notify.clone(),
-                    runtime_context.render_dirty.clone(),
-                )
+                spawn_restored(dock_argv.as_deref())
             }
         };
 
@@ -688,7 +699,12 @@ fn restore_tab(
             Ok(runtime) => {
                 let terminal_id = TerminalId::alloc();
                 let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone());
-                if was_imported {
+                // The dock slot is an inert placeholder, never a shell: it must
+                // restore its own command and must not respawn a shell on exit
+                // even when the snapshot recorded that command as launch_argv.
+                if let Some(argv) = dock_argv {
+                    terminal = terminal.with_launch_argv(argv);
+                } else if was_imported {
                     if let Some(argv) = saved_launch_argv {
                         terminal = terminal.with_launch_argv(argv).with_respawn_shell_on_exit();
                     }
@@ -780,6 +796,17 @@ fn restore_tab(
     let pane_ids = collect_pane_ids(&node);
     let Some(focus) = resolve_restored_pane(snap.focused, &id_map, &surviving, &pane_ids) else {
         return (None, failed_imports);
+    };
+    // An older snapshot can restore focus on a docked-sidebar slot. The slot is
+    // client chrome, so start on the first real pane instead.
+    let focus = if dock_panes.contains(&focus) {
+        pane_ids
+            .iter()
+            .copied()
+            .find(|pane| !dock_panes.contains(pane))
+            .unwrap_or(focus)
+    } else {
+        focus
     };
     let Some(root_pane) = resolve_restored_pane(snap.root_pane, &id_map, &surviving, &pane_ids)
     else {
@@ -2161,6 +2188,219 @@ mod tests {
                 runtime.shutdown();
             }
         }
+    }
+
+    fn dock_slot_session_snapshot(dock_launch_argv: Option<Vec<String>>) -> SessionSnapshot {
+        let cwd = std::env::current_dir().unwrap();
+        let pane_snapshot = |label: Option<&str>, launch_argv: Option<Vec<String>>| {
+            super::super::snapshot::PaneSnapshot {
+                cwd: cwd.clone(),
+                label: label.map(str::to_string),
+                agent_name: None,
+                managed_agent_kind: None,
+                agent_session: None,
+                agent_resume: None,
+                launch_argv,
+            }
+        };
+        SessionSnapshot {
+            version: super::super::snapshot::SNAPSHOT_VERSION,
+            workspaces: vec![WorkspaceSnapshot {
+                id: Some("w1".into()),
+                custom_name: None,
+                identity_cwd: cwd.clone(),
+                worktree_space: None,
+                public_pane_numbers: HashMap::new(),
+                next_public_pane_number: 0,
+                public_tab_numbers: Vec::new(),
+                next_public_tab_number: 0,
+                tabs: vec![TabSnapshot {
+                    custom_name: None,
+                    layout: LayoutSnapshot::Split {
+                        direction: super::super::snapshot::DirectionSnapshot::Horizontal,
+                        ratio: 0.2,
+                        first: Box::new(LayoutSnapshot::Pane(0)),
+                        second: Box::new(LayoutSnapshot::Pane(1)),
+                    },
+                    panes: HashMap::from([
+                        (0, pane_snapshot(None, None)),
+                        (
+                            1,
+                            pane_snapshot(
+                                Some(crate::api::schema::DOCKED_SIDEBAR_PANE_LABEL),
+                                dock_launch_argv,
+                            ),
+                        ),
+                    ]),
+                    zoomed: false,
+                    // An older snapshot can have left focus on the dock slot.
+                    focused: Some(1),
+                    root_pane: Some(0),
+                }],
+                active_tab: 0,
+            }],
+            active: Some(0),
+            selected: 0,
+            sidebar_width: None,
+            sidebar_section_split: None,
+            collapsed_space_keys: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_keeps_the_dock_slot_on_the_placeholder() {
+        let snapshot = dock_slot_session_snapshot(Some(crate::app::dock_slot_argv()));
+        let (events, _event_rx) = mpsc::channel(8);
+
+        let (workspaces, terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+
+        let dock = terminals
+            .values()
+            .find(|terminal| {
+                terminal.manual_label.as_deref()
+                    == Some(crate::api::schema::DOCKED_SIDEBAR_PANE_LABEL)
+            })
+            .expect("dock slot terminal should restore");
+        assert!(
+            dock.launch_argv.is_some(),
+            "the dock slot must restore its placeholder command, not the login shell"
+        );
+        assert!(
+            !dock.respawn_shell_on_exit,
+            "the dock slot must not respawn a shell after its placeholder exits"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            dock.launch_argv
+                .as_deref()
+                .and_then(|argv| argv.first())
+                .map(String::as_str),
+            Some("sleep")
+        );
+        let main = terminals
+            .values()
+            .find(|terminal| terminal.manual_label.is_none())
+            .expect("main pane terminal should restore");
+        assert_eq!(main.launch_argv, None);
+        let tab = &workspaces[0].tabs[0];
+        let focused = tab.layout.focused();
+        assert_eq!(
+            tab.terminal_id(focused),
+            Some(&main.id),
+            "restore must not focus the dock slot"
+        );
+        for (_, runtime) in runtimes {
+            runtime.shutdown();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_handoff_keeps_the_dock_slot_on_the_placeholder() {
+        let snapshot = dock_slot_session_snapshot(Some(crate::app::dock_slot_argv()));
+        let (events, _event_rx) = mpsc::channel(8);
+        let (workspaces, terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        let dock_terminal_id = terminals
+            .values()
+            .find(|terminal| {
+                terminal.manual_label.as_deref()
+                    == Some(crate::api::schema::DOCKED_SIDEBAR_PANE_LABEL)
+            })
+            .expect("dock slot terminal should restore")
+            .id
+            .clone();
+        let tab = &workspaces[0].tabs[0];
+        let dock_pane_id = tab
+            .layout
+            .pane_ids()
+            .into_iter()
+            .find(|pane_id| tab.terminal_id(*pane_id) == Some(&dock_terminal_id))
+            .expect("dock pane should be laid out");
+
+        let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+        let captured = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0);
+        let runtime = runtimes
+            .get(&dock_terminal_id)
+            .expect("dock runtime should exist");
+        runtime
+            .pause_handoff_reader(std::time::Duration::from_secs(2))
+            .unwrap();
+        let state = runtime.handoff_runtime_state(dock_pane_id.raw());
+        let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        let mut imports = HashMap::from([(
+            dock_pane_id.raw(),
+            crate::handoff_runtime::ImportedHandoffRuntime {
+                master_fd: runtime.duplicate_handoff_fd().unwrap(),
+                state,
+            },
+        )]);
+        let (events, _event_rx) = mpsc::channel(8);
+        let (restored_workspaces, restored_terminals, restored_runtimes) = restore_handoff(
+            &captured,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            &mut imports,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+        .unwrap();
+
+        let dock = restored_terminals
+            .values()
+            .find(|terminal| {
+                terminal.manual_label.as_deref()
+                    == Some(crate::api::schema::DOCKED_SIDEBAR_PANE_LABEL)
+            })
+            .expect("imported dock slot terminal should restore");
+        assert_eq!(
+            dock.launch_argv,
+            Some(crate::app::dock_slot_argv()),
+            "the imported dock slot must keep its placeholder command"
+        );
+        assert!(
+            !dock.respawn_shell_on_exit,
+            "the imported dock slot must not respawn a shell after its placeholder exits"
+        );
+        let main = restored_terminals
+            .values()
+            .find(|terminal| terminal.manual_label.is_none())
+            .expect("main pane terminal should restore");
+        let tab = &restored_workspaces[0].tabs[0];
+        assert_eq!(
+            tab.terminal_id(tab.layout.focused()),
+            Some(&main.id),
+            "restore must not focus the dock slot"
+        );
+        for (_, runtime) in restored_runtimes {
+            runtime.shutdown();
+        }
+        drop(runtimes);
     }
 
     fn snapshot_with_saved_pane_history() -> (SessionSnapshot, SessionHistorySnapshot) {

@@ -28,6 +28,51 @@ pub(in crate::client::shell) fn render_sidebar_background(
     }
 }
 
+/// Render the client-owned sidebar into an arbitrary rect (a pane slot).
+/// Used when the sidebar is docked inside the tab layout instead of the
+/// full-height left column. Hits are written into `hits` so mouse handling
+/// keeps working at the docked position.
+pub(super) fn render_docked_sidebar(
+    buffer: &mut Buffer,
+    area: Rect,
+    snapshot: &ClientShellSnapshot,
+    config: &ClientShellConfig,
+    state: &mut ShellRenderState<'_>,
+    collapsed: bool,
+    hits: &mut ShellHitMap,
+) {
+    if area.is_empty() {
+        return;
+    }
+    if state.endpoints.len() > 1 {
+        if collapsed {
+            super::endpoint_sidebar::render_collapsed(buffer, area, config, state, hits);
+        } else {
+            super::endpoint_sidebar::render_expanded(
+                buffer,
+                area,
+                Some(snapshot),
+                config,
+                state,
+                hits,
+            );
+        }
+    } else if collapsed {
+        render_collapsed_sidebar(
+            buffer,
+            area,
+            snapshot,
+            config,
+            state
+                .selected_workspace_id
+                .map(|target| target.workspace_id.as_str()),
+            hits,
+        );
+    } else {
+        render_sidebar(buffer, area, snapshot, config, state, hits);
+    }
+}
+
 pub(super) fn render_mode_bar(
     buffer: &mut Buffer,
     pane_area: Rect,
@@ -322,22 +367,29 @@ pub(super) fn render_shell(
         );
     }
     if !config.mouse_capture {
-        hits.sidebar_divider = Rect::default();
-        hits.sidebar_section_divider = Rect::default();
-        hits.workspace_scrollbar = Rect::default();
-        hits.agent_scrollbar = Rect::default();
-        hits.agent_sort_toggle = Rect::default();
-        hits.new_workspace = Rect::default();
-        hits.machines.clear();
-        hits.workspaces.clear();
-        hits.agents.clear();
-        hits.endpoint_agents.clear();
+        clear_mouse_sidebar_hits(&mut hits);
         hits.tab_scroll_left = Rect::default();
         hits.tab_scroll_right = Rect::default();
         hits.new_tab = Rect::default();
         hits.pane_splits.clear();
     }
     hits
+}
+
+/// Drop the sidebar controls that only exist for the mouse. The docked sidebar
+/// renders after `render_shell`, so it shares this clear with the chrome one.
+pub(in crate::client::shell) fn clear_mouse_sidebar_hits(hits: &mut ShellHitMap) {
+    hits.sidebar_divider = Rect::default();
+    hits.sidebar_section_divider = Rect::default();
+    hits.sidebar_section_area = Rect::default();
+    hits.workspace_scrollbar = Rect::default();
+    hits.agent_scrollbar = Rect::default();
+    hits.agent_sort_toggle = Rect::default();
+    hits.new_workspace = Rect::default();
+    hits.machines.clear();
+    hits.workspaces.clear();
+    hits.agents.clear();
+    hits.endpoint_agents.clear();
 }
 
 pub(super) fn put_right_text(buffer: &mut Buffer, area: Rect, y: u16, text: &str, style: Style) {

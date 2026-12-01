@@ -1,5 +1,37 @@
 use super::*;
 
+fn mode_bar_pane_area(pane_surface: Rect, dock: Option<Rect>) -> Rect {
+    let Some(dock) = dock else {
+        return pane_surface;
+    };
+    if pane_surface.is_empty() {
+        return pane_surface;
+    }
+    let bar_row = pane_surface.y + pane_surface.height - 1;
+    if dock.y > bar_row || dock.y.saturating_add(dock.height) <= bar_row {
+        return pane_surface;
+    }
+    if dock.x <= pane_surface.x {
+        let start = dock.right().max(pane_surface.x);
+        Rect::new(
+            start,
+            pane_surface.y,
+            pane_surface.right().saturating_sub(start),
+            pane_surface.height,
+        )
+    } else if dock.right() >= pane_surface.right() {
+        let end = dock.x.min(pane_surface.right());
+        Rect::new(
+            pane_surface.x,
+            pane_surface.y,
+            end.saturating_sub(pane_surface.x),
+            pane_surface.height,
+        )
+    } else {
+        pane_surface
+    }
+}
+
 fn restore_mode_bar(
     frame: &mut FrameData,
     bar: Option<Rect>,
@@ -186,6 +218,10 @@ impl ClientShellState {
             return None;
         }
         let layout = self.layout(cols, rows);
+        let dock_pane_id = self
+            .has_docked_sidebar()
+            .then(|| self.docked_sidebar_pane().map(|pane| pane.pane_id.clone()))
+            .flatten();
         if self.last_tab_bar_width != Some(layout.tab_bar.width) {
             self.last_tab_bar_width = Some(layout.tab_bar.width);
             self.reveal_focused_tab = true;
@@ -274,6 +310,22 @@ impl ClientShellState {
                 pixel_height: pane.pixel_height,
             })
             .collect();
+        // The dock pane is a geometry slot: the client draws the sidebar over
+        // it, so its terminal must not receive mouse hits or a cursor.
+        if let Some(dock_pane_id) = dock_pane_id.as_deref() {
+            self.hits.panes.retain(|hit| hit.pane_id != dock_pane_id);
+        }
+        let dock_rect = dock_pane_id
+            .as_deref()
+            .and_then(|dock_id| surface.panes.iter().find(|pane| pane.pane_id == dock_id))
+            .map(|pane| {
+                Rect::new(
+                    layout.pane_surface.x.saturating_add(pane.rect.x),
+                    layout.pane_surface.y.saturating_add(pane.rect.y),
+                    pane.rect.width,
+                    pane.rect.height,
+                )
+            });
         let topology_signature = pane_surface_topology_signature(surface);
         self.hits.pane_splits = surface
             .splits
@@ -313,7 +365,7 @@ impl ClientShellState {
         {
             layout.tab_bar
         } else {
-            layout.pane_surface
+            mode_bar_pane_area(layout.pane_surface, dock_rect)
         };
         let mobile_navigate_panel = !layout.mobile_header.is_empty()
             && self.mode == ClientShellMode::Navigate
@@ -344,6 +396,51 @@ impl ClientShellState {
             frame.cells[start..start + usize::from(bar.width)].to_vec()
         });
         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
+        if let Some(dock_rect) = dock_rect {
+            let mut sidebar_buffer = Buffer::empty(dock_rect);
+            render::render_docked_sidebar(
+                &mut sidebar_buffer,
+                dock_rect,
+                snapshot,
+                &self.config,
+                &mut render::ShellRenderState {
+                    machine_diagnostics: &self.machine_diagnostics,
+                    endpoints: &self.endpoints,
+                    active_endpoint_id: &self.active_endpoint_id,
+                    collapsed_endpoints: &self.collapsed_endpoints,
+                    collapsed_groups: &self.collapsed_groups,
+                    remote_collapsed_groups: &self.remote_collapsed_groups,
+                    workspace_scroll: &mut self.workspace_scroll,
+                    agent_scroll: &mut self.agent_scroll,
+                    tab_scroll: &mut self.tab_scroll,
+                    reveal_focused_workspace: &mut self.reveal_focused_workspace,
+                    reveal_focused_tab: &mut self.reveal_focused_tab,
+                    sidebar_collapsed: self.sidebar_collapsed,
+                    sidebar_section_split: self.sidebar_section_split,
+                    tab_drag_insert_index,
+                    selected_workspace_id: self
+                        .navigate_workspace_id
+                        .as_ref()
+                        .filter(|_| valid_navigation_target)
+                        .or_else(|| pending_workspace_highlight.map(|pending| &pending.target)),
+                    reveal_navigation_workspace: &mut self.reveal_navigation_workspace,
+                    dragged_workspace_id,
+                    workspace_drop_indicator_row,
+                },
+                self.sidebar_collapsed
+                    && dock_rect.width
+                        <= super::state::docked_sidebar_collapsed_max_width(surface.frame.width),
+                &mut self.hits,
+            );
+            blit_buffer_region(&mut frame, &sidebar_buffer, dock_rect);
+            // Width is owned by the pane split, not the chrome drag handle.
+            self.hits.sidebar_divider = Rect::default();
+            if !self.config.mouse_capture {
+                // The dock renders after the chrome clear, so clear its
+                // invisible controls the same way.
+                render::clear_mouse_sidebar_hits(&mut self.hits);
+            }
+        }
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
         let has_selection = self

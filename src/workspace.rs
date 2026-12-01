@@ -619,8 +619,9 @@ impl Workspace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn split_focused_command(
+    pub fn split_pane_command(
         &mut self,
+        target: PaneId,
         direction: Direction,
         rows: u16,
         cols: u16,
@@ -640,7 +641,8 @@ impl Workspace {
         let new_pane = self
             .active_tab_mut()
             .expect("workspace must always have at least one tab")
-            .split_focused_command(
+            .split_pane_command(
+                target,
                 direction,
                 rows,
                 cols,
@@ -866,17 +868,20 @@ impl Workspace {
 
     /// Remove a specific pane from this workspace without terminating its runtime.
     /// Returns true if the workspace should close.
-    pub fn remove_pane(&mut self, pane_id: PaneId) -> bool {
+    pub fn remove_pane(&mut self, pane_id: PaneId, is_slot: impl Fn(PaneId) -> bool) -> bool {
         let Some(tab_idx) = self.find_tab_index_for_pane(pane_id) else {
             return false;
         };
-        let pane_count = self.tabs[tab_idx].layout.pane_count();
+        let (remaining, leaves_only_slots) = self.pane_removal_shape(tab_idx, pane_id, &is_slot);
         let tab_count = self.tabs.len();
-        if pane_count <= 1 {
+        if self.tabs[tab_idx].layout.pane_count() <= 1 || leaves_only_slots {
             if tab_count <= 1 {
                 return true;
             }
             self.tabs.remove(tab_idx);
+            for pane in remaining {
+                self.unregister_pane(pane);
+            }
             self.unregister_pane(pane_id);
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
@@ -888,16 +893,66 @@ impl Workspace {
 
         if let Some((removed, _terminal_id)) = self.tabs[tab_idx].remove_pane(pane_id) {
             self.unregister_pane(removed);
+            self.focus_off_slots(tab_idx, &is_slot);
         }
         false
     }
 
-    pub(crate) fn take_pane_for_move(&mut self, pane_id: PaneId) -> Option<TakenPane> {
+    /// Focus can fall back to a docked-sidebar slot when the pane it came from
+    /// is gone. The slot is client chrome, so move focus to the next real pane
+    /// in the order the fallback would have used without the slot.
+    fn focus_off_slots(&mut self, tab_idx: usize, is_slot: &impl Fn(PaneId) -> bool) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        let focused = tab.layout.focused();
+        if !is_slot(focused) {
+            return;
+        }
+        let panes = tab.layout.pane_ids();
+        let Some(slot_idx) = panes.iter().position(|pane| *pane == focused) else {
+            return;
+        };
+        let fallback = panes[slot_idx + 1..]
+            .iter()
+            .find(|pane| !is_slot(**pane))
+            .or_else(|| panes[..slot_idx].iter().rev().find(|pane| !is_slot(**pane)))
+            .copied();
+        if let Some(fallback) = fallback {
+            tab.layout.focus_pane_without_history(fallback);
+        }
+    }
+
+    fn pane_removal_shape(
+        &self,
+        tab_idx: usize,
+        pane_id: PaneId,
+        is_slot: &impl Fn(PaneId) -> bool,
+    ) -> (Vec<PaneId>, bool) {
+        let remaining = self.tabs[tab_idx]
+            .layout
+            .pane_ids()
+            .into_iter()
+            .filter(|pane| *pane != pane_id)
+            .collect::<Vec<_>>();
+        let leaves_only_slots =
+            !remaining.is_empty() && remaining.iter().all(|pane| is_slot(*pane));
+        (remaining, leaves_only_slots)
+    }
+
+    pub(crate) fn take_pane_for_move(
+        &mut self,
+        pane_id: PaneId,
+        is_slot: impl Fn(PaneId) -> bool,
+    ) -> Option<TakenPane> {
         let tab_idx = self.find_tab_index_for_pane(pane_id)?;
-        let pane_count = self.tabs[tab_idx].layout.pane_count();
-        if pane_count <= 1 {
+        let (remaining, leaves_only_slots) = self.pane_removal_shape(tab_idx, pane_id, &is_slot);
+        if self.tabs[tab_idx].layout.pane_count() <= 1 || leaves_only_slots {
             let mut tab = self.tabs.remove(tab_idx);
             let moved = tab.take_pane_for_move(pane_id)?;
+            for pane in remaining {
+                self.unregister_pane(pane);
+            }
             self.adjust_active_tab_after_removal(tab_idx);
             return Some(TakenPane {
                 moved,
@@ -907,6 +962,7 @@ impl Workspace {
         }
 
         let moved = self.tabs[tab_idx].take_pane_for_move(pane_id)?;
+        self.focus_off_slots(tab_idx, &is_slot);
         Some(TakenPane {
             moved,
             removed_tab_idx: None,
@@ -1108,7 +1164,7 @@ impl Workspace {
         self.active_tab().map(|tab| tab.layout.focused())
     }
 
-    pub fn close_pane(&mut self, pane_id: PaneId) -> bool {
+    pub fn close_pane(&mut self, pane_id: PaneId, is_slot: impl Fn(PaneId) -> bool) -> bool {
         let tab_idx = match self.find_tab_index_for_pane(pane_id) {
             Some(idx) => idx,
             None => return false,
@@ -1131,6 +1187,7 @@ impl Workspace {
 
         if let Some((removed, _terminal_id)) = self.tabs[tab_idx].close_pane(pane_id) {
             self.unregister_pane(removed);
+            self.focus_off_slots(tab_idx, &is_slot);
         }
         false
     }
@@ -1254,7 +1311,7 @@ impl Workspace {
         let mut ws = Self::test_new("adversarial-identity");
         let removed_pane = ws.test_split(Direction::Horizontal);
         ws.test_split(Direction::Vertical);
-        assert!(!ws.close_pane(removed_pane));
+        assert!(!ws.close_pane(removed_pane, |_| false));
         let _unused_raw_id = PaneId::alloc();
         let later_pane = ws.test_split(Direction::Horizontal);
 
@@ -1427,6 +1484,7 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Node;
 
     #[test]
     fn generated_workspace_ids_are_short_base32_handles() {
@@ -1481,7 +1539,7 @@ mod tests {
         assert_eq!(ws.public_pane_number(second), Some(2));
         assert_eq!(ws.public_pane_number(third), Some(3));
 
-        assert!(!ws.close_pane(second));
+        assert!(!ws.close_pane(second, |_| false));
 
         assert_eq!(ws.public_pane_number(root), Some(1));
         assert_eq!(ws.public_pane_number(second), None);
@@ -1489,6 +1547,56 @@ mod tests {
 
         let fourth = ws.test_split(Direction::Horizontal);
         assert_eq!(ws.public_pane_number(fourth), Some(4));
+    }
+
+    #[test]
+    fn closing_a_pane_focuses_the_same_neighbour_with_or_without_the_dock() {
+        let strip = PaneId::alloc();
+        let right = PaneId::alloc();
+        let dock = PaneId::alloc();
+        let main = PaneId::alloc();
+        let top = |bottom: Node| Node::Split {
+            direction: Direction::Vertical,
+            ratio: 0.5,
+            first: Box::new(Node::Split {
+                direction: Direction::Horizontal,
+                ratio: 0.5,
+                first: Box::new(Node::Pane(strip)),
+                second: Box::new(Node::Pane(right)),
+            }),
+            second: Box::new(bottom),
+        };
+        let saved_workspace = |root: Node, panes: &[PaneId]| {
+            let mut ws = Workspace::test_new("saved-layout");
+            let tab = &mut ws.tabs[0];
+            tab.layout = TileLayout::from_saved(root, main);
+            tab.panes = panes
+                .iter()
+                .map(|pane| (*pane, PaneState::new(TerminalId::alloc())))
+                .collect();
+            tab.root_pane = tab.layout.pane_ids()[0];
+            ws
+        };
+
+        let mut docked = saved_workspace(
+            top(Node::Split {
+                direction: Direction::Horizontal,
+                ratio: 0.2,
+                first: Box::new(Node::Pane(dock)),
+                second: Box::new(Node::Pane(main)),
+            }),
+            &[strip, right, dock, main],
+        );
+        assert!(!docked.close_pane(main, |pane| pane == dock));
+        assert_eq!(
+            docked.focused_pane_id(),
+            Some(right),
+            "the dock must not change which real pane the close falls back to"
+        );
+
+        let mut undocked = saved_workspace(top(Node::Pane(main)), &[strip, right, main]);
+        assert!(!undocked.close_pane(main, |_| false));
+        assert_eq!(undocked.focused_pane_id(), Some(right));
     }
 
     #[test]
@@ -1545,7 +1653,7 @@ mod tests {
         let mut source = Workspace::test_new("source");
         let source_pane = source.tabs[0].root_pane;
         let taken = source
-            .take_pane_for_move(source_pane)
+            .take_pane_for_move(source_pane, |_| false)
             .expect("source pane should be movable");
         let mut target = Workspace::test_new("target");
         let missing_target = PaneId::alloc();

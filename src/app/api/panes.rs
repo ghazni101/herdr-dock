@@ -3,11 +3,11 @@ use bytes::Bytes;
 use crate::api::schema::{
     EventData, EventEnvelope, EventKind, PaneClearAgentAuthorityParams, PaneCopyMotion,
     PaneCopyMotionParams, PaneCopySearchDirection, PaneCopySearchParams, PaneCurrentParams,
-    PaneDirection, PaneEdgesParams, PaneEdgesResult, PaneFocusDirectionParams,
-    PaneFocusDirectionReason, PaneFocusDirectionResult, PaneInfo, PaneInputSetParams,
-    PaneLayoutPane, PaneLayoutParams, PaneLayoutRect, PaneLayoutSnapshot, PaneLayoutSplit,
-    PaneListParams, PaneMoveDestination, PaneMoveParams, PaneMoveReason, PaneMoveResult,
-    PaneNeighborParams, PaneNeighborResult, PaneProcessInfo, PaneProcessInfoParams,
+    PaneDirection, PaneDockSidebarParams, PaneEdgesParams, PaneEdgesResult,
+    PaneFocusDirectionParams, PaneFocusDirectionReason, PaneFocusDirectionResult, PaneInfo,
+    PaneInputSetParams, PaneLayoutPane, PaneLayoutParams, PaneLayoutRect, PaneLayoutSnapshot,
+    PaneLayoutSplit, PaneListParams, PaneMoveDestination, PaneMoveParams, PaneMoveReason,
+    PaneMoveResult, PaneNeighborParams, PaneNeighborResult, PaneProcessInfo, PaneProcessInfoParams,
     PaneProcessInfoProcess, PaneReadParams, PaneReadResult, PaneReleaseAgentParams,
     PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
     PaneReportMetadataParams, PaneResizeParams, PaneResizeReason, PaneResizeResult,
@@ -37,17 +37,26 @@ impl App {
         } else if let Some(workspace_id) = params.workspace_id.as_deref() {
             self.parse_workspace_id(workspace_id).and_then(|ws_idx| {
                 let pane_id = self.state.workspaces.get(ws_idx)?.focused_pane_id()?;
+                let pane_id = self.implicit_operation_pane(ws_idx, pane_id)?;
                 Some((ws_idx, pane_id))
             })
         } else {
             self.state.active.and_then(|ws_idx| {
                 let pane_id = self.state.workspaces.get(ws_idx)?.focused_pane_id()?;
+                let pane_id = self.implicit_operation_pane(ws_idx, pane_id)?;
                 Some((ws_idx, pane_id))
             })
         };
         let Some((ws_idx, target_pane_id)) = target else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
+        if self.pane_is_dock_slot(ws_idx, target_pane_id) {
+            return encode_error(
+                id,
+                "pane_split_failed",
+                "the docked sidebar slot is client chrome and cannot be split",
+            );
+        }
         let extra_env = match super::env::normalize_launch_env(params.env) {
             Ok(env) => env,
             Err((code, message)) => return encode_error(id, &code, message),
@@ -220,6 +229,13 @@ impl App {
                 .get(ws_idx)
                 .and_then(crate::workspace::Workspace::focused_pane_id)
                 == Some(pane_id);
+        if self.pane_is_dock_slot(ws_idx, pane_id) {
+            return encode_error(
+                id,
+                "scrollback_editor_failed",
+                "the docked sidebar slot is client chrome and cannot be edited",
+            );
+        }
         if !is_focused {
             return encode_error(id, "stale_pane_target", "pane is no longer focused");
         }
@@ -495,6 +511,13 @@ impl App {
         let Some(_tab_idx) = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id) else {
             return pane_not_found(id, &target.pane_id);
         };
+        if self.pane_is_dock_slot(ws_idx, pane_id) {
+            return encode_error(
+                id,
+                "pane_focus_failed",
+                "the docked sidebar slot is client chrome and cannot be focused",
+            );
+        }
 
         self.state.focus_pane_in_workspace(ws_idx, pane_id);
         self.state.mark_active_tab_seen();
@@ -790,6 +813,13 @@ impl App {
             else {
                 return encode_error(id, "pane_not_found", "source pane not found");
             };
+            if self.pane_is_dock_slot(ws_idx, source_pane_id) {
+                return encode_error(
+                    id,
+                    "invalid_pane_swap",
+                    "the docked sidebar slot is client chrome and cannot be swapped",
+                );
+            }
             let Some(tab_idx) =
                 self.state.workspaces[ws_idx].find_tab_index_for_pane(source_pane_id)
             else {
@@ -832,6 +862,16 @@ impl App {
                     let tab_idx = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id)?;
                     Some((ws_idx, tab_idx, pane_id))
                 });
+            if source.is_some_and(|(ws_idx, _, pane_id)| self.pane_is_dock_slot(ws_idx, pane_id))
+                || target
+                    .is_some_and(|(ws_idx, _, pane_id)| self.pane_is_dock_slot(ws_idx, pane_id))
+            {
+                return encode_error(
+                    id,
+                    "invalid_pane_swap",
+                    "the docked sidebar slot is client chrome and cannot be swapped",
+                );
+            }
             let response_context = source
                 .map(|(ws_idx, tab_idx, _)| (ws_idx, tab_idx))
                 .or_else(|| target.map(|(ws_idx, tab_idx, _)| (ws_idx, tab_idx)))
@@ -958,6 +998,13 @@ impl App {
         else {
             return encode_error(id, "pane_not_found", "source pane not found");
         };
+        if self.pane_is_dock_slot(source_ws_idx, source_pane_id) {
+            return encode_error(
+                id,
+                "pane_move_failed",
+                "the docked sidebar slot is client chrome and cannot be moved",
+            );
+        }
         let previous_pane_id = self
             .public_pane_id(source_ws_idx, source_pane_id)
             .unwrap_or_else(|| pane_id.clone());
@@ -975,8 +1022,10 @@ impl App {
         else {
             return encode_error(id, "pane_not_found", "source pane not found");
         };
+        let source_dock_ratio = self.session_dock_ratio();
         let recovery_context = PaneMoveRecoveryContext {
             source_ws_idx,
+            dock_ratio: source_dock_ratio,
             previous_workspace_id: previous_workspace_id.clone(),
             previous_workspace_label: self.state.workspaces[source_ws_idx].custom_name.clone(),
             previous_tab_label: self.state.workspaces[source_ws_idx].tabs[source_tab_idx]
@@ -1091,10 +1140,28 @@ impl App {
                         }
                         pane_id
                     }
-                    None => self.state.workspaces[target_ws_idx].tabs[target_tab_idx]
-                        .layout
-                        .focused(),
+                    None => {
+                        let focused = self.state.workspaces[target_ws_idx].tabs[target_tab_idx]
+                            .layout
+                            .focused();
+                        let Some(pane_id) = self.implicit_operation_pane(target_ws_idx, focused)
+                        else {
+                            return encode_error(
+                                id,
+                                "pane_move_failed",
+                                "target tab has no pane to insert beside",
+                            );
+                        };
+                        pane_id
+                    }
                 };
+                if self.pane_is_dock_slot(target_ws_idx, target_pane_id) {
+                    return encode_error(
+                        id,
+                        "pane_move_failed",
+                        "the docked sidebar slot is client chrome and cannot be a move target",
+                    );
+                }
                 let Some(target_tab_id) = self.public_tab_id(target_ws_idx, target_tab_idx) else {
                     return encode_error(id, "tab_not_found", format!("tab {tab_id} not found"));
                 };
@@ -1132,16 +1199,30 @@ impl App {
             }
         };
 
+        let source_dock_panes = self.tab_dock_slot_panes(source_ws_idx, source_tab_idx);
+        let source_dock_terminal_ids = {
+            let tab = &self.state.workspaces[source_ws_idx].tabs[source_tab_idx];
+            source_dock_panes
+                .iter()
+                .filter_map(|pane_id| tab.terminal_id(*pane_id).cloned())
+                .collect::<Vec<_>>()
+        };
         let previous_focus = self.state.current_pane_focus_target();
-        let taken = match self
-            .state
-            .workspaces
-            .get_mut(source_ws_idx)
-            .and_then(|ws| ws.take_pane_for_move(source_pane_id))
-        {
+        let taken = match self.state.workspaces.get_mut(source_ws_idx).and_then(|ws| {
+            ws.take_pane_for_move(source_pane_id, |pane_id| {
+                source_dock_panes.contains(&pane_id)
+            })
+        }) {
             Some(taken) => taken,
             None => return encode_error(id, "pane_move_failed", "source pane could not be moved"),
         };
+        if taken.removed_tab_idx.is_some() && !source_dock_panes.is_empty() {
+            self.state
+                .remove_plugin_pane_records(source_dock_panes.iter().copied());
+            self.state
+                .remove_unattached_terminal_ids(source_dock_terminal_ids);
+            self.shutdown_detached_terminal_runtimes();
+        }
         let source_removed_tab_id = taken.removed_tab_idx.map(|_| previous_tab_id.clone());
         let source_workspace_empty = taken.workspace_empty;
         let moved = taken.moved;
@@ -1241,6 +1322,9 @@ impl App {
                         self.render_dirty.clone(),
                     );
                 created_tab = true;
+                if let Some(ratio) = source_dock_ratio {
+                    self.apply_default_dock_slot_with_ratio(target_ws_idx, target_tab_idx, ratio);
+                }
                 (target_ws_idx, target_tab_idx, moved_pane_id)
             }
             ResolvedPaneMoveDestination::NewWorkspace { label, tab_label } => {
@@ -1264,6 +1348,9 @@ impl App {
                 let target_ws_idx = self.state.workspaces.len() - 1;
                 created_workspace = true;
                 created_tab = true;
+                if let Some(ratio) = source_dock_ratio {
+                    self.apply_default_dock_slot_with_ratio(target_ws_idx, 0, ratio);
+                }
                 (target_ws_idx, 0, moved_pane_id)
             }
         };
@@ -1345,6 +1432,9 @@ impl App {
                 data: EventData::TabCreated { tab: tab.clone() },
             });
         }
+        if created_tab.is_some() {
+            self.emit_non_root_pane_created_events(target_ws_idx, target_tab_idx);
+        }
         self.emit_event(EventEnvelope {
             event: EventKind::PaneMoved,
             data: EventData::PaneMoved {
@@ -1372,13 +1462,16 @@ impl App {
         moved: crate::workspace::MovedPane,
     ) {
         if let Some(ws_idx) = self.parse_workspace_id(&context.previous_workspace_id) {
-            self.state.workspaces[ws_idx].create_tab_from_existing_pane(
+            let tab_idx = self.state.workspaces[ws_idx].create_tab_from_existing_pane(
                 moved,
                 context.previous_tab_label,
                 self.event_tx.clone(),
                 self.render_notify.clone(),
                 self.render_dirty.clone(),
             );
+            if let Some(ratio) = context.dock_ratio {
+                self.apply_default_dock_slot_with_ratio(ws_idx, tab_idx, ratio);
+            }
         } else {
             let mut workspace = crate::workspace::Workspace::from_existing_pane(
                 context.previous_workspace_label,
@@ -1401,6 +1494,9 @@ impl App {
                 self.state.selected += 1;
             }
             self.state.workspaces.insert(insert_idx, workspace);
+            if let Some(ratio) = context.dock_ratio {
+                self.apply_default_dock_slot_with_ratio(insert_idx, 0, ratio);
+            }
         }
         self.state.mark_session_dirty();
         self.schedule_session_save();
@@ -1419,6 +1515,13 @@ impl App {
         let Some(pane_public_id) = self.public_pane_id(ws_idx, pane_id) else {
             return encode_error(id, "pane_not_found", "pane not found");
         };
+        if self.pane_is_dock_slot(ws_idx, pane_id) {
+            return encode_error(
+                id,
+                "pane_zoom_failed",
+                "the docked sidebar slot is client chrome and cannot be zoomed",
+            );
+        }
         let command = match params.mode {
             PaneZoomMode::Toggle => PaneZoomCommand::Toggle,
             PaneZoomMode::On => PaneZoomCommand::On,
@@ -1487,6 +1590,26 @@ impl App {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        // The docked sidebar is client chrome with a fixed identity: renaming it
+        // away would turn it into an ordinary, focusable pane, so closing the
+        // pane is the only undock path.
+        if self.pane_is_dock_slot(ws_idx, pane_id) {
+            return encode_error(
+                id,
+                "pane_rename_failed",
+                "the docked sidebar slot is client chrome and cannot be renamed; close the pane to undock it",
+            );
+        }
+        let label = params.label.map(|label| label.trim().to_string());
+        // Writing the dock label would hide a live pane behind the sidebar, and
+        // the pane would then have no rename path out.
+        if label.as_deref() == Some(crate::api::schema::DOCKED_SIDEBAR_PANE_LABEL) {
+            return encode_error(
+                id,
+                "pane_rename_failed",
+                "the docked sidebar label is reserved: use pane.dock_sidebar to dock a pane and pane.close to undock it",
+            );
+        }
         let Some(terminal_id) = self
             .state
             .workspaces
@@ -1499,12 +1622,77 @@ impl App {
         let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
             return pane_not_found(id, &params.pane_id);
         };
-        match params.label.map(|label| label.trim().to_string()) {
+        match label {
             Some(label) if !label.is_empty() => terminal.set_manual_label(label),
             _ => terminal.clear_manual_label(),
         }
         self.state.mark_session_dirty();
         let pane = self.pane_info(ws_idx, pane_id).unwrap();
+
+        encode_success(id, ResponseResult::PaneInfo { pane })
+    }
+
+    /// Create the docked sidebar slot through the same path new spaces and tabs
+    /// use, so a dock is born inert: placeholder argv, no shell or rc files, no
+    /// agent detection, and no focus. The dock label is fixed here, which is why
+    /// `pane.rename` refuses it in both directions.
+    pub(super) fn handle_pane_dock_sidebar(
+        &mut self,
+        id: String,
+        params: PaneDockSidebarParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        if self.pane_is_dock_slot(ws_idx, pane_id) {
+            return encode_error(
+                id,
+                "pane_dock_sidebar_failed",
+                "the docked sidebar slot is client chrome and cannot carry another dock; close the pane to undock it",
+            );
+        }
+        let Some(tab_idx) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.find_tab_index_for_pane(pane_id))
+        else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let ratio = match params.ratio {
+            Some(ratio) if ratio.is_finite() && (0.0..1.0).contains(&ratio) => ratio,
+            Some(ratio) => {
+                return encode_error(
+                    id,
+                    "invalid_dock_ratio",
+                    format!("dock ratio must be between 0.0 and 1.0 exclusive, got {ratio}"),
+                );
+            }
+            None => self
+                .session_dock_ratio()
+                .unwrap_or_else(|| self.default_dock_ratio()),
+        };
+        let Some(dock) = self.apply_default_dock_slot_with_ratio(ws_idx, tab_idx, ratio) else {
+            return encode_error(
+                id,
+                "pane_dock_sidebar_failed",
+                "the docked sidebar can only be created beside a tab's only pane",
+            );
+        };
+        self.state.mark_session_dirty();
+        self.schedule_session_save();
+        let Some(pane) = self.pane_info(ws_idx, dock) else {
+            return encode_error(
+                id,
+                "pane_dock_sidebar_failed",
+                "the docked sidebar slot is unavailable",
+            );
+        };
+        self.emit_event(EventEnvelope {
+            event: EventKind::PaneCreated,
+            data: EventData::PaneCreated { pane: pane.clone() },
+        });
+        self.emit_layout_updated_event(ws_idx, tab_idx);
 
         encode_success(id, ResponseResult::PaneInfo { pane })
     }
@@ -1971,6 +2159,21 @@ impl App {
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return Err(pane_not_found(id, &target.pane_id));
         };
+        let tab_idx = self.state.workspaces[ws_idx].find_tab_index_for_pane(pane_id);
+        if let Some(tab_idx) = tab_idx {
+            if self
+                .state
+                .tab_left_with_only_dock_slots(ws_idx, tab_idx, pane_id)
+            {
+                let Some(tab_id) = self.public_tab_id(ws_idx, tab_idx) else {
+                    return Err(pane_not_found(id, &target.pane_id));
+                };
+                return self.close_tab(id, &crate::api::schema::TabTarget { tab_id });
+            }
+        }
+        let dock_panes = tab_idx
+            .map(|tab_idx| self.tab_dock_slot_panes(ws_idx, tab_idx))
+            .unwrap_or_default();
         let workspace_id = self.public_workspace_id(ws_idx);
         let layout_update_target = self.layout_update_target_after_pane_removal(ws_idx, pane_id);
         if self.state.close_pane_would_close_workspace(ws_idx, pane_id) {
@@ -1992,7 +2195,7 @@ impl App {
             let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
                 return Err(pane_not_found(id, &target.pane_id));
             };
-            ws.close_pane(pane_id)
+            ws.close_pane(pane_id, |pane| dock_panes.contains(&pane))
         };
         self.state.remove_plugin_pane_records([pane_id]);
         if should_close_workspace {
@@ -2103,7 +2306,14 @@ impl App {
     }
 
     fn resolve_swap_source(&self, pane_id: Option<&str>) -> Option<(usize, PaneId)> {
-        self.resolve_optional_pane(pane_id)
+        match pane_id {
+            Some(pane_id) => self.parse_pane_id(pane_id),
+            None => {
+                let (ws_idx, pane_id) = self.resolve_optional_pane(None)?;
+                let pane_id = self.implicit_operation_pane(ws_idx, pane_id)?;
+                Some((ws_idx, pane_id))
+            }
+        }
     }
 
     fn directional_pane_target(
@@ -2114,7 +2324,14 @@ impl App {
         direction: PaneDirection,
     ) -> Option<PaneId> {
         let tab = self.state.workspaces.get(ws_idx)?.tabs.get(tab_idx)?;
-        let panes = tab.layout.panes(self.state.view.terminal_area);
+        // The docked sidebar is client chrome, not a user pane: navigation and
+        // swaps step over it exactly as they would without it.
+        let panes = tab
+            .layout
+            .panes(self.state.view.terminal_area)
+            .into_iter()
+            .filter(|pane| !self.pane_is_dock_slot(ws_idx, pane.id))
+            .collect::<Vec<_>>();
         let source = panes.iter().find(|pane| pane.id == source_pane_id)?;
         find_in_direction(source, direction.into(), &panes)
     }
@@ -2240,6 +2457,7 @@ enum ResolvedPaneMoveDestination {
 
 struct PaneMoveRecoveryContext {
     source_ws_idx: usize,
+    dock_ratio: Option<f32>,
     previous_workspace_id: String,
     previous_workspace_label: Option<String>,
     previous_tab_label: Option<String>,
@@ -2775,6 +2993,32 @@ mod tests {
             },
         );
         assert!(response.contains("stale_content"));
+    }
+
+    #[test]
+    fn api_edit_scrollback_rejects_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        app.state.workspaces[0].tabs[0].layout.focus_pane(dock);
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+        let before = app.state.workspaces[0].tabs[0].layout.pane_ids();
+
+        let response = app.handle_pane_edit_scrollback(
+            "req".into(),
+            PaneTarget {
+                pane_id: dock_public,
+            },
+        );
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "scrollback_editor_failed");
+        assert!(
+            error.error.message.contains("sidebar"),
+            "rejection should name the sidebar slot, got {message:?}",
+            message = error.error.message
+        );
+        assert!(app.overlay_panes.is_empty());
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_ids(), before);
     }
 
     #[tokio::test]
@@ -3609,6 +3853,712 @@ mod tests {
         ));
     }
 
+    fn dock_first_tab(app: &mut App) -> PaneId {
+        crate::app::api::test_support::dock_tab(app, 0, 0)
+    }
+
+    fn dock_flags(app: &App, ws_idx: usize, tab_idx: usize) -> Vec<bool> {
+        let tab = &app.state.workspaces[ws_idx].tabs[tab_idx];
+        tab.layout
+            .pane_ids()
+            .into_iter()
+            .map(|pane_id| {
+                tab.terminal_id(pane_id)
+                    .and_then(|terminal_id| app.state.terminals.get(terminal_id))
+                    .is_some_and(|terminal| {
+                        terminal.manual_label.as_deref()
+                            == Some(crate::api::schema::DOCKED_SIDEBAR_PANE_LABEL)
+                    })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn api_pane_move_to_new_tab_adds_the_dock_slot() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        app.state.default_shell = crate::app::exiting_test_command().into();
+        dock_first_tab(&mut app);
+        let moved = app.state.workspaces[0].tabs[0].root_pane;
+
+        let response = app.handle_pane_move(
+            "req".into(),
+            PaneMoveParams {
+                pane_id: public_pane_id,
+                destination: PaneMoveDestination::NewTab {
+                    workspace_id: None,
+                    label: Some("moved".into()),
+                },
+                focus: true,
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(success.result, ResponseResult::PaneMove { .. }));
+        assert_eq!(app.state.workspaces[0].tabs.len(), 1);
+        assert_eq!(app.state.workspaces[0].tabs[0].root_pane, moved);
+        assert_eq!(dock_flags(&app, 0, 0), vec![true, false]);
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.focused(), moved);
+        crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn api_pane_move_to_new_workspace_adds_the_dock_slot() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        app.state.default_shell = crate::app::exiting_test_command().into();
+        dock_first_tab(&mut app);
+        let moved = app.state.workspaces[0].tabs[0].root_pane;
+
+        let response = app.handle_pane_move(
+            "req".into(),
+            PaneMoveParams {
+                pane_id: public_pane_id,
+                destination: PaneMoveDestination::NewWorkspace {
+                    label: Some("moved".into()),
+                    tab_label: None,
+                },
+                focus: true,
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(success.result, ResponseResult::PaneMove { .. }));
+        let ws_idx = app.state.workspaces.len() - 1;
+        assert_eq!(app.state.workspaces[ws_idx].tabs[0].root_pane, moved);
+        assert_eq!(dock_flags(&app, ws_idx, 0), vec![true, false]);
+        crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[test]
+    fn api_pane_move_rejects_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+
+        for destination in [
+            PaneMoveDestination::NewTab {
+                workspace_id: None,
+                label: Some("moved".into()),
+            },
+            PaneMoveDestination::NewWorkspace {
+                label: Some("moved".into()),
+                tab_label: None,
+            },
+        ] {
+            let response = app.handle_pane_move(
+                "req".into(),
+                PaneMoveParams {
+                    pane_id: dock_public.clone(),
+                    destination,
+                    focus: true,
+                },
+            );
+
+            let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(error.error.code, "pane_move_failed");
+            assert!(
+                error.error.message.contains("sidebar"),
+                "rejection should name the sidebar slot, got {message:?}",
+                message = error.error.message
+            );
+        }
+        assert_eq!(app.state.workspaces.len(), 1);
+        assert_eq!(app.state.workspaces[0].tabs.len(), 1);
+        assert_eq!(dock_flags(&app, 0, 0), vec![true, false]);
+    }
+
+    fn split_params(target: Option<String>) -> PaneSplitParams {
+        PaneSplitParams {
+            workspace_id: None,
+            target_pane_id: target,
+            direction: SplitDirection::Right,
+            ratio: None,
+            cwd: None,
+            focus: false,
+            right_click: crate::api::schema::PaneRightClickTarget::Herdr,
+            env: std::collections::HashMap::new(),
+        }
+    }
+
+    fn pane_rect(
+        app: &App,
+        ws_idx: usize,
+        tab_idx: usize,
+        pane_id: PaneId,
+    ) -> ratatui::layout::Rect {
+        app.state.workspaces[ws_idx].tabs[tab_idx]
+            .layout
+            .panes(app.state.view.terminal_area)
+            .into_iter()
+            .find(|pane| pane.id == pane_id)
+            .expect("pane must be laid out")
+            .rect
+    }
+
+    fn compute_test_view(app: &mut App) {
+        crate::ui::compute_view_with_runtime_registry(
+            &mut app.state,
+            &crate::terminal::TerminalRuntimeRegistry::new(),
+            ratatui::layout::Rect::new(0, 0, 100, 20),
+        );
+    }
+
+    #[test]
+    fn api_pane_split_rejects_the_dock_slot_as_target() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+        let before = app.state.workspaces[0].tabs[0].layout.pane_ids();
+
+        let response = app.handle_pane_split("req".into(), split_params(Some(dock_public)));
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "pane_split_failed");
+        assert!(
+            error.error.message.contains("sidebar"),
+            "rejection should name the sidebar slot, got {message:?}",
+            message = error.error.message
+        );
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_ids(), before);
+    }
+
+    #[test]
+    fn api_pane_move_rejects_the_dock_slot_as_insert_target() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        let target_tab_idx = app.state.workspaces[0].test_add_tab(Some("target"));
+        let dock = crate::app::api::test_support::dock_tab(&mut app, 0, target_tab_idx);
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+        let tab_id = app.public_tab_id(0, target_tab_idx).unwrap();
+        let before = app.state.workspaces[0].tabs[target_tab_idx]
+            .layout
+            .pane_ids();
+
+        let response = app.handle_pane_move(
+            "req".into(),
+            PaneMoveParams {
+                pane_id: public_pane_id,
+                destination: PaneMoveDestination::Tab {
+                    tab_id,
+                    target_pane_id: Some(dock_public),
+                    split: SplitDirection::Right,
+                    ratio: None,
+                },
+                focus: true,
+            },
+        );
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "pane_move_failed");
+        assert!(
+            error.error.message.contains("sidebar"),
+            "rejection should name the sidebar slot, got {message:?}",
+            message = error.error.message
+        );
+        assert_eq!(
+            app.state.workspaces[0].tabs[target_tab_idx]
+                .layout
+                .pane_ids(),
+            before
+        );
+    }
+
+    #[test]
+    fn api_pane_swap_direction_treats_the_dock_neighbor_as_no_neighbor() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        let main = app.state.workspaces[0].tabs[0].root_pane;
+        let main_public = app.public_pane_id(0, main).unwrap();
+        let before = app.state.workspaces[0].tabs[0].layout.pane_ids();
+        compute_test_view(&mut app);
+
+        let response = app.handle_pane_swap(
+            "req".into(),
+            PaneSwapParams {
+                pane_id: Some(main_public),
+                direction: Some(PaneDirection::Left),
+                ..PaneSwapParams::default()
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneSwap { swap: swap_result } = success.result else {
+            panic!("expected pane swap response");
+        };
+        assert!(!swap_result.changed);
+        assert_eq!(swap_result.reason, Some(PaneSwapReason::NoNeighbor));
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_ids(), before);
+        assert_ne!(app.state.workspaces[0].tabs[0].layout.focused(), dock);
+    }
+
+    #[test]
+    fn api_pane_swap_direction_retargets_an_unnamed_dock_source() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        let main = app.state.workspaces[0].tabs[0].root_pane;
+        let main_public = app.public_pane_id(0, main).unwrap();
+        app.state.active = Some(0);
+        app.state.workspaces[0].tabs[0].layout.focus_pane(dock);
+        let before = app.state.workspaces[0].tabs[0].layout.pane_ids();
+        compute_test_view(&mut app);
+
+        let response = app.handle_pane_swap(
+            "req".into(),
+            PaneSwapParams {
+                pane_id: None,
+                direction: Some(PaneDirection::Left),
+                ..PaneSwapParams::default()
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneSwap { swap: swap_result } = success.result else {
+            panic!("expected pane swap response");
+        };
+        assert_eq!(swap_result.source_pane_id, main_public);
+        assert!(!swap_result.changed);
+        assert_eq!(swap_result.reason, Some(PaneSwapReason::NoNeighbor));
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_ids(), before);
+    }
+
+    #[test]
+    fn api_pane_swap_rejects_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        let main = app.state.workspaces[0].tabs[0].root_pane;
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+        let main_public = app.public_pane_id(0, main).unwrap();
+        let before = app.state.workspaces[0].tabs[0].layout.pane_ids();
+
+        let response = app.handle_pane_swap(
+            "req".into(),
+            PaneSwapParams {
+                source_pane_id: Some(main_public),
+                target_pane_id: Some(dock_public),
+                ..PaneSwapParams::default()
+            },
+        );
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "invalid_pane_swap");
+        assert!(
+            error.error.message.contains("sidebar"),
+            "rejection should name the sidebar slot, got {message:?}",
+            message = error.error.message
+        );
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_ids(), before);
+    }
+
+    #[tokio::test]
+    async fn api_pane_split_implicit_target_falls_back_from_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        app.state.default_shell = crate::app::exiting_test_command().into();
+        app.state.active = Some(0);
+        let dock = dock_first_tab(&mut app);
+        app.state.workspaces[0].tabs[0].layout.focus_pane(dock);
+        compute_test_view(&mut app);
+        let dock_before = pane_rect(&app, 0, 0, dock);
+
+        let response = app.handle_pane_split("req".into(), split_params(None));
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneInfo { pane } = success.result else {
+            panic!("expected pane info response");
+        };
+        let new_pane = app.parse_pane_id(&pane.pane_id).unwrap().1;
+        assert_ne!(new_pane, dock);
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.pane_ids().len(), 3);
+        compute_test_view(&mut app);
+        let dock_after = pane_rect(&app, 0, 0, dock);
+        let new_rect = pane_rect(&app, 0, 0, new_pane);
+        assert_eq!(dock_after, dock_before, "the dock split must not change");
+        assert!(
+            new_rect.x >= dock_after.right(),
+            "the new pane belongs beside the primary pane, not inside the dock column"
+        );
+        crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[test]
+    fn api_pane_move_implicit_target_falls_back_from_the_dock_slot() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        app.state.default_shell = crate::app::exiting_test_command().into();
+        app.state.active = Some(0);
+        app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        let target_tab_idx = app.state.workspaces[0].test_add_tab(Some("target"));
+        let dock = crate::app::api::test_support::dock_tab(&mut app, 0, target_tab_idx);
+        app.state.workspaces[0].active_tab = target_tab_idx;
+        app.state.workspaces[0].tabs[target_tab_idx]
+            .layout
+            .focus_pane(dock);
+        compute_test_view(&mut app);
+        let dock_before = pane_rect(&app, 0, target_tab_idx, dock);
+        let tab_id = app.public_tab_id(0, target_tab_idx).unwrap();
+
+        let response = app.handle_pane_move(
+            "req".into(),
+            PaneMoveParams {
+                pane_id: public_pane_id,
+                destination: PaneMoveDestination::Tab {
+                    tab_id,
+                    target_pane_id: None,
+                    split: SplitDirection::Right,
+                    ratio: None,
+                },
+                focus: false,
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneMove { move_result } = success.result else {
+            panic!("expected pane move response");
+        };
+        let moved_pane = app.parse_pane_id(&move_result.pane.pane_id).unwrap().1;
+        assert_eq!(
+            app.state.workspaces[0].tabs[target_tab_idx]
+                .layout
+                .pane_ids()
+                .len(),
+            3
+        );
+        compute_test_view(&mut app);
+        let dock_after = pane_rect(&app, 0, target_tab_idx, dock);
+        let moved_rect = pane_rect(&app, 0, target_tab_idx, moved_pane);
+        assert_eq!(dock_after, dock_before, "the dock split must not change");
+        assert!(
+            moved_rect.x >= dock_after.right(),
+            "the moved pane belongs beside the primary pane, not inside the dock column"
+        );
+        crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn api_pane_move_out_of_a_docked_tab_closes_the_tab() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        app.state.default_shell = crate::app::exiting_test_command().into();
+        let dock = dock_first_tab(&mut app);
+        let dock_terminal = app.state.workspaces[0].tabs[0]
+            .terminal_id(dock)
+            .cloned()
+            .unwrap();
+
+        let response = app.handle_pane_move(
+            "req".into(),
+            PaneMoveParams {
+                pane_id: public_pane_id,
+                destination: PaneMoveDestination::NewTab {
+                    workspace_id: None,
+                    label: Some("moved".into()),
+                },
+                focus: true,
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(success.result, ResponseResult::PaneMove { .. }));
+        assert_eq!(app.state.workspaces[0].tabs.len(), 1);
+        assert!(app.state.workspaces[0].tabs[0].terminal_id(dock).is_none());
+        assert!(!app.state.terminals.contains_key(&dock_terminal));
+        assert_eq!(dock_flags(&app, 0, 0), vec![true, false]);
+        crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn api_pane_close_of_the_last_non_dock_pane_closes_the_tab() {
+        let (mut app, public_pane_id) = app_with_test_workspace();
+        app.state.default_shell = crate::app::exiting_test_command().into();
+        let dock = dock_first_tab(&mut app);
+        let dock_terminal = app.state.workspaces[0].tabs[0]
+            .terminal_id(dock)
+            .cloned()
+            .unwrap();
+        let workspace_id = app.public_workspace_id(0);
+        app.handle_api_request(crate::api::schema::Request {
+            id: "req".into(),
+            method: crate::api::schema::Method::TabCreate(crate::api::schema::TabCreateParams {
+                workspace_id: Some(workspace_id),
+                cwd: None,
+                focus: false,
+                label: None,
+                env: Default::default(),
+            }),
+        });
+        assert_eq!(app.state.workspaces[0].tabs.len(), 2);
+
+        let response = app.handle_pane_close(
+            "req".into(),
+            crate::api::schema::PaneTarget {
+                pane_id: public_pane_id,
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(success.result, ResponseResult::Ok {}));
+        assert_eq!(app.state.workspaces[0].tabs.len(), 1);
+        assert!(!app.state.terminals.contains_key(&dock_terminal));
+        crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[test]
+    fn pane_died_in_a_docked_tab_takes_the_slot_with_the_workspace() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        let dock_terminal = app.state.workspaces[0].tabs[0]
+            .terminal_id(dock)
+            .cloned()
+            .unwrap();
+        let main = app.state.workspaces[0].tabs[0].root_pane;
+
+        app.state
+            .handle_app_event(crate::events::AppEvent::PaneDied {
+                pane_id: main,
+                exit_reason: crate::platform::ChildExitReason::Exited,
+            });
+
+        assert!(app.state.workspaces.is_empty());
+        assert!(!app.state.terminals.contains_key(&dock_terminal));
+    }
+
+    /// The monitor-strip layout: a strip and a second pane above a docked
+    /// sidebar and the user's main pane. The dock is wide enough to win the
+    /// geometric neighbour tie against main, which is exactly when navigation
+    /// used to land on the chrome slot.
+    fn strip_docked_tab(app: &mut App) -> (PaneId, PaneId, PaneId, PaneId) {
+        let main = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.workspaces[0].tabs[0].layout.focus_pane(main);
+        let ws = &mut app.state.workspaces[0];
+        let strip = ws.test_split(ratatui::layout::Direction::Vertical);
+        assert!(ws.tabs[0].layout.swap_panes(main, strip));
+        assert!(ws.tabs[0].layout.set_ratio_at(&[], 0.2));
+        ws.tabs[0].layout.focus_pane(strip);
+        let right = ws.test_split(ratatui::layout::Direction::Horizontal);
+        assert!(ws.tabs[0].layout.set_ratio_at(&[false], 0.5));
+        ws.tabs[0].layout.focus_pane(main);
+        let dock = ws.test_split(ratatui::layout::Direction::Horizontal);
+        assert!(ws.tabs[0].layout.swap_panes(main, dock));
+        assert!(ws.tabs[0].layout.set_ratio_at(&[true], 0.3));
+        ws.tabs[0].layout.focus_pane(main);
+        app.state.ensure_test_terminals();
+        let terminal_id = app.state.workspaces[0].tabs[0]
+            .terminal_id(dock)
+            .cloned()
+            .unwrap();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_manual_label(crate::api::schema::DOCKED_SIDEBAR_PANE_LABEL.into());
+        (strip, right, dock, main)
+    }
+
+    fn expect_success(response: &str) {
+        let error: serde_json::Value = serde_json::from_str(response).unwrap();
+        assert!(
+            error.get("error").is_none(),
+            "expected success, got {response}"
+        );
+    }
+
+    #[test]
+    fn pane_focus_direction_skips_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let (strip, _right, dock, main) = strip_docked_tab(&mut app);
+        compute_test_view(&mut app);
+        let strip_public = app.public_pane_id(0, strip).unwrap();
+        let main_public = app.public_pane_id(0, main).unwrap();
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+
+        let response = app.handle_pane_focus_direction(
+            "req".into(),
+            PaneFocusDirectionParams {
+                pane_id: Some(strip_public),
+                direction: PaneDirection::Down,
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneFocusDirection { focus } = success.result else {
+            panic!("expected pane focus direction response");
+        };
+        assert!(focus.changed, "focus must step over the dock slot");
+        assert_eq!(
+            app.state.workspaces[0].tabs[0].layout.focused(),
+            main,
+            "focus must step over the dock slot"
+        );
+        assert_eq!(focus.focused_pane_id, Some(main_public.clone()));
+        assert_ne!(focus.focused_pane_id, Some(dock_public));
+
+        let response = app.handle_pane_focus_direction(
+            "req".into(),
+            PaneFocusDirectionParams {
+                pane_id: Some(main_public.clone()),
+                direction: PaneDirection::Left,
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneFocusDirection { focus } = success.result else {
+            panic!("expected pane focus direction response");
+        };
+        assert!(!focus.changed, "the dock slot is not a navigation target");
+        assert_eq!(focus.reason, Some(PaneFocusDirectionReason::NoNeighbor));
+        assert_eq!(focus.focused_pane_id, Some(main_public));
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.focused(), main);
+    }
+
+    /// `handle_pane_neighbor` shares `directional_pane_target` with focus, so it
+    /// is the discriminating path for moving the dock filter into the helper.
+    #[test]
+    fn pane_neighbor_skips_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let (strip, _right, dock, main) = strip_docked_tab(&mut app);
+        compute_test_view(&mut app);
+        let strip_public = app.public_pane_id(0, strip).unwrap();
+        let main_public = app.public_pane_id(0, main).unwrap();
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+
+        let response = app.handle_pane_neighbor(
+            "req".into(),
+            PaneNeighborParams {
+                pane_id: Some(strip_public),
+                direction: PaneDirection::Down,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneNeighbor { neighbor } = success.result else {
+            panic!("expected pane neighbor response");
+        };
+        assert_eq!(neighbor.neighbor_pane_id, Some(main_public.clone()));
+        assert_ne!(neighbor.neighbor_pane_id, Some(dock_public));
+
+        let response = app.handle_pane_neighbor(
+            "req".into(),
+            PaneNeighborParams {
+                pane_id: Some(main_public),
+                direction: PaneDirection::Left,
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneNeighbor { neighbor } = success.result else {
+            panic!("expected pane neighbor response");
+        };
+        assert_eq!(neighbor.neighbor_pane_id, None);
+    }
+
+    /// Regression: the pre-fix swap filtered the helper's dock result into
+    /// `NoNeighbor`, so it stopped swapping with main once the helper returned
+    /// the dock for strip-to-Down.
+    #[test]
+    fn pane_swap_direction_skips_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let (strip, _right, dock, main) = strip_docked_tab(&mut app);
+        compute_test_view(&mut app);
+        let strip_public = app.public_pane_id(0, strip).unwrap();
+
+        let response = app.handle_pane_swap(
+            "req".into(),
+            PaneSwapParams {
+                pane_id: Some(strip_public),
+                direction: Some(PaneDirection::Down),
+                ..PaneSwapParams::default()
+            },
+        );
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PaneSwap { swap } = success.result else {
+            panic!("expected pane swap response");
+        };
+        assert!(swap.changed, "swap must step over the dock slot");
+        assert_eq!(swap.target_pane_id, app.public_pane_id(0, main));
+        assert_ne!(swap.target_pane_id, app.public_pane_id(0, dock));
+    }
+
+    /// Closing the focused pane with no focus history used to pick the next
+    /// pane in tree order, which is the dock slot.
+    #[test]
+    fn closing_a_pane_never_moves_focus_to_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let (strip, right, dock, main) = strip_docked_tab(&mut app);
+        app.state.workspaces[0].tabs[0].layout.focus_pane(right);
+        let main_public = app.public_pane_id(0, main).unwrap();
+        expect_success(&app.handle_pane_close(
+            "req".into(),
+            PaneTarget {
+                pane_id: main_public,
+            },
+        ));
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.focused(), right);
+
+        let right_public = app.public_pane_id(0, right).unwrap();
+        expect_success(&app.handle_pane_close(
+            "req".into(),
+            PaneTarget {
+                pane_id: right_public,
+            },
+        ));
+
+        let focused = app.state.workspaces[0].tabs[0].layout.focused();
+        assert_eq!(focused, strip, "focus must not land on the dock slot");
+        assert_ne!(focused, dock);
+    }
+
+    #[test]
+    fn pane_death_never_moves_focus_to_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let (strip, right, dock, main) = strip_docked_tab(&mut app);
+        app.state.workspaces[0].tabs[0].layout.focus_pane(right);
+        let main_public = app.public_pane_id(0, main).unwrap();
+        expect_success(&app.handle_pane_close(
+            "req".into(),
+            PaneTarget {
+                pane_id: main_public,
+            },
+        ));
+
+        app.state
+            .handle_app_event(crate::events::AppEvent::PaneDied {
+                pane_id: right,
+                exit_reason: crate::platform::ChildExitReason::Exited,
+            });
+
+        let focused = app.state.workspaces[0].tabs[0].layout.focused();
+        assert_eq!(focused, strip, "focus must not land on the dock slot");
+        assert_ne!(focused, dock);
+    }
+
+    #[tokio::test]
+    async fn moving_the_focused_pane_never_moves_focus_to_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        app.state.default_shell = crate::app::exiting_test_command().into();
+        let (strip, right, dock, main) = strip_docked_tab(&mut app);
+        app.state.workspaces[0].tabs[0].layout.focus_pane(right);
+        let main_public = app.public_pane_id(0, main).unwrap();
+        expect_success(&app.handle_pane_close(
+            "req".into(),
+            PaneTarget {
+                pane_id: main_public,
+            },
+        ));
+        let right_public = app.public_pane_id(0, right).unwrap();
+
+        let response = app.handle_pane_move(
+            "req".into(),
+            PaneMoveParams {
+                pane_id: right_public,
+                destination: PaneMoveDestination::NewTab {
+                    workspace_id: None,
+                    label: None,
+                },
+                focus: true,
+            },
+        );
+
+        expect_success(&response);
+        let focused = app.state.workspaces[0].tabs[0].layout.focused();
+        assert_eq!(focused, strip, "focus must not land on the dock slot");
+        assert_ne!(focused, dock);
+        crate::app::api::test_support::shutdown_test_runtimes(&mut app);
+    }
+
     #[test]
     fn api_pane_move_to_new_workspace_closes_empty_source_workspace() {
         let mut app = app_with_linked_worktree();
@@ -3828,6 +4778,7 @@ mod tests {
         let previous_workspace_id = app.public_workspace_id(0);
         let context = PaneMoveRecoveryContext {
             source_ws_idx: 0,
+            dock_ratio: None,
             previous_workspace_id: previous_workspace_id.clone(),
             previous_workspace_label: app.state.workspaces[0].custom_name.clone(),
             previous_tab_label: app.state.workspaces[0].tabs[0].custom_name.clone(),
@@ -3835,7 +4786,7 @@ mod tests {
             identity_cwd: app.state.workspaces[0].identity_cwd.clone(),
         };
         let taken = app.state.workspaces[0]
-            .take_pane_for_move(source)
+            .take_pane_for_move(source, |_| false)
             .expect("source pane should be movable");
         app.state.workspaces.remove(0);
         app.state.active = None;
@@ -4084,6 +5035,32 @@ mod tests {
             EventData::LayoutUpdated { layout }
                 if layout.focused_pane_id == app.public_pane_id(0, right).unwrap()
         ));
+    }
+
+    #[test]
+    fn api_pane_zoom_rejects_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        let main = app.state.workspaces[0].tabs[0].root_pane;
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+
+        let response = app.handle_pane_zoom(
+            "req".into(),
+            PaneZoomParams {
+                pane_id: Some(dock_public),
+                mode: PaneZoomMode::Toggle,
+            },
+        );
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "pane_zoom_failed");
+        assert!(
+            error.error.message.contains("sidebar"),
+            "rejection should name the sidebar slot, got {message:?}",
+            message = error.error.message
+        );
+        assert!(!app.state.workspaces[0].tabs[0].zoomed);
+        assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(main));
     }
 
     #[test]
@@ -4358,6 +5335,31 @@ mod tests {
 
         let error: ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "pane_not_found");
+    }
+
+    #[test]
+    fn api_pane_focus_rejects_the_dock_slot() {
+        let (mut app, _public_pane_id) = app_with_test_workspace();
+        let dock = dock_first_tab(&mut app);
+        let main = app.state.workspaces[0].tabs[0].root_pane;
+        let dock_public = app.public_pane_id(0, dock).unwrap();
+
+        let response = app.handle_pane_focus(
+            "req".into(),
+            PaneTarget {
+                pane_id: dock_public,
+            },
+        );
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "pane_focus_failed");
+        assert!(
+            error.error.message.contains("sidebar"),
+            "rejection should name the sidebar slot, got {message:?}",
+            message = error.error.message
+        );
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.focused(), main);
+        assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(main));
     }
 
     #[test]
